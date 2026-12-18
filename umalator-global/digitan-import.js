@@ -387,6 +387,14 @@
 
 	const esc = (x) => String(x).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
 
+	// copied from components/scorecalc.ts (RankThresholds); the rank icon index is the first threshold above the score
+	const RANK_THRESHOLDS = [300, 600, 900, 1300, 1800, 2300, 2900, 3500, 4900, 6500, 8200, 10000, 12100, 14500, 15900, 17500, 19200, 19600, 20000, 20400, 20800, 21200, 21600, 22100, 22500, 23000, 23400, 23900, 24300, 24800, 25300, 25800, 26300, 26800, 27300, 27800, 28300, 28800, 29400, 29900, 30400, 31000, 31500, 32100, 32700, 33200, 33800, 34400, 35000, 35600, 36200, 36800, 37500, 38100, 38700, 39400, 40000, 40700, 41300, 42000, 42700, 43400, 44000, 44700, 45400, 46200, 46900, 47600, 48300, 49000, 49800, 50500, 51300, 52000, 52800, 53600, 54400, 55200, 55900, 56700, 57500, 58400, 59200, 60000, 60800, 61700, 62500, 63400, 64200, 65100, 66400, 67700, 69000, 70300, 71600, 72900, 74400, 76000, 76600, 77200, 77800, 78500, 79100, 79700, 80400, 81000, 81700, 82300, 83000, 83600, 84300, 84900, 85600, 86200, 86700, 87300, 87900, 88500, 89100, 89700, 90300, 90900, 91400, 92000, 92600, 93200, 93800, 94400, 95000, 95600, 96300, 96900, 97500, 98000, 98500, 99000, 99600, 100100, 100600, 101100, 101700, 102200, 102700, 103200, 103800, 104300, 104800, 105400, 105900, 106400, 106900, 107500, 108000, 108500, 109100, 109600, 110100, 110700, 111200, 111800, 112300, 112800, 113400, 113900, 114400, 115000, 115500, 116100, 116600, 117100, 117700, 118200, 118800, 119300, 119900, 120400, 121000, 121500, 122000, 122600, 123100, 123700, 124200, 124800, 125300, 125900, 126400, 127000, 127500, 128100, 128700, 129200, 129800, 130300, 130900, 131400, 132000, 132500, 133100, 133700, 134200, 134800, 135300, 135900, 136500, 137000, 137600, 138100, 138700, 139300, 139800, 140400, 141000, 141500, 142100, 142700, 143200, 143800, 144400, 144900, 145500, 146100, 146600, 147200, 147800, 148400, 148900, 149500, 150100, 150700, 151200, 151800, 152400, 153000, 153500, 154100, 154700, 155300, 155900, 156400, 157000, 157600, 158200, 158800, 159300, 159900, 160500, 161100, 161700, 162300, 162900, 163400, 164000, 164600, 165200, 165800, 166400, 167000, 167600, 168200, 168700, 169300, 169900, 170500, 171100, 171700, 172300, 172900, 173500, 174100, 174700, 175300, 175900, 176500, 177100, 177700, 178300, 178900, 179500, 180100, 180700, 181300, 181900, 182500, 183100, 183700, 184300, 184900, 185500, 186200, 186800, 187400, 188000, 188600, 189200, 189800, 190400];
+	function rankIcon(score) {
+		let idx = RANK_THRESHOLDS.findIndex(x => x > score);
+		if (idx == -1) idx = RANK_THRESHOLDS.length;
+		return `/uma-tools/icons/rank/utx_txt_rank_${String(idx).padStart(2, '0')}.png`;
+	}
+
 	const STRATEGY_NAMES = {Nige: 'Front', Senkou: 'Pace', Sasi: 'Late', Oikomi: 'End'};
 
 	async function openPicker(items, saveLoadButton) {
@@ -452,7 +460,7 @@
 					? [`<input type="checkbox" disabled />`, `<span title="${esc(r.error)}">${esc(r.name)}</span>`, '', '', '', '', '', '', '', '']
 					: [`<input type="checkbox" ${r.saved || selected.has(r.i) ? 'checked' : ''} ${r.saved ? 'disabled' : ''} />`,
 					   `<div class="digitanPickerName">${icon}<span>${esc(r.name)}${r.saved ? ' <em>(saved)</em>' : ''}</span></div>`,
-					   r.score, r.uma.speed, r.uma.stamina, r.uma.power, r.uma.guts, r.uma.wisdom,
+					   `<div class="digitanPickerRank"><img src="${rankIcon(r.score)}" width="26" height="26" loading="lazy" /><span>${r.score}</span></div>`, r.uma.speed, r.uma.stamina, r.uma.power, r.uma.guts, r.uma.wisdom,
 					   `${STRATEGY_NAMES[r.uma.strategy] || r.uma.strategy} ${r.uma.strategyAptitude}`, r.uma.skills.length];
 				tr.innerHTML = cells.map(c => `<td>${c}</td>`).join('');
 				tbody.appendChild(tr);
@@ -583,6 +591,7 @@
 .digitanPickerList tbody tr.disabled { cursor: default; opacity: .5; }
 .digitanPickerList td:nth-child(2) { text-align: left; }
 .digitanPickerName { display: flex; align-items: center; gap: 6px; }
+.digitanPickerRank { display: flex; align-items: center; justify-content: center; gap: 4px; }
 .digitanPickerFooter { display: flex; gap: 12px; align-items: center; justify-content: flex-end; }
 .digitanPickerCount { margin-right: auto; }
 .digitanPickerFooter > button { min-width: 110px; }
