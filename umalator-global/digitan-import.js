@@ -1,4 +1,5 @@
-// Import umas exported from digitan.fans (stables.json) into the Umalator's saved umas.
+// Import umas from digitan.fans into the Umalator's saved umas, either from a stables.json export or by looking up a
+// 9-digit in-game Partner ID ("Load from Partner ID" in each uma's Save & load menu, which also loads it into that slot).
 //
 // This is a standalone add-on: it does not depend on the main bundle. It converts each exported game record into the
 // Umalator's serialized uma format and writes it to the same IndexedDB store that "Save & load" reads from, so imported
@@ -23,6 +24,11 @@
 		'proper_running_style_nige', 'proper_running_style_senko', 'proper_running_style_sashi', 'proper_running_style_oikomi',
 		'proper_ground_turf', 'proper_ground_dirt'
 	];
+
+	// Where Partner ID lookups go. {id} is replaced by the 9-digit Partner ID. The response must be digitan.fans' format
+	// ({source, id, gameJson} or a raw game record). digitan.fans only answers browsers on its own site unless its owner
+	// allows this one, so this can be pointed at a proxy instead by setting window.DIGITAN_LOOKUP_URL before this script.
+	const LOOKUP_URL = window.DIGITAN_LOOKUP_URL || 'https://www.digitan.fans/api/partners/{id}';
 
 	let dataPromise = null;
 	function loadData() {
@@ -188,23 +194,31 @@
 			const store = tx.objectStore('umas');
 			const existing = await reqPromise(store.getAll());
 			const seen = new Set(existing.map(e => e.importKey).filter(Boolean));
+			const existingIds = new Map(existing.filter(e => e.importKey).map(e => [e.importKey, e.id]));
 			let added = 0, duplicates = 0;
+			const ids = [];
 			const now = Date.now();
 			converted.forEach((c, i) => {
 				const importKey = 'digitan:' + JSON.stringify(c.uma);
-				if (seen.has(importKey)) { ++duplicates; return; }
-				seen.add(importKey);
+				if (existingIds.has(importKey)) {
+					++duplicates;
+					const id = existingIds.get(importKey);
+					if (id != null) ids.push(Promise.resolve(id));
+					return;
+				}
+				existingIds.set(importKey, null);
 				// stagger timestamps so the save manager (sorted by modified) keeps the file's order
 				const t = new Date(now - i);
-				store.add({title: c.title, uma: c.uma, score: c.score, modified: t, lastUsed: t, importKey});
+				ids.push(reqPromise(store.add({title: c.title, uma: c.uma, score: c.score, modified: t, lastUsed: t, importKey})));
 				++added;
 			});
+			const idsDone = Promise.all(ids);
 			await new Promise((resolve, reject) => {
 				tx.oncomplete = resolve;
 				tx.onerror = () => reject(tx.error);
 				tx.onabort = () => reject(tx.error);
 			});
-			return {added, duplicates};
+			return {added, duplicates, ids: await idsDone};
 		} finally {
 			db.close();
 		}
@@ -235,6 +249,102 @@
 		});
 		const {added, duplicates} = converted.length > 0 ? await saveAll(converted) : {added: 0, duplicates: 0};
 		return {added, duplicates, failures, warnings};
+	}
+
+	async function lookupPartner(partnerId) {
+		const id = String(partnerId).replace(/\D/g, '');
+		if (!/^\d{9}$/.test(id)) throw new Error('A Partner ID is 9 digits.');
+		let res;
+		try {
+			res = await fetch(LOOKUP_URL.replace('{id}', encodeURIComponent(id)), {headers: {Accept: 'application/json'}});
+		} catch (e) {
+			throw new Error('Couldn\'t reach the lookup server. digitan.fans may not allow lookups from this site yet; ' +
+				'use Add to stable → Export on digitan.fans and "Import digitan.fans stables.json" instead.');
+		}
+		const json = await res.json().catch(() => null);
+		if (!res.ok) {
+			throw new Error((json && typeof json.message == 'string' && json.message) || `Lookup failed (HTTP ${res.status}).`);
+		}
+		const records = collectRecords(json);
+		if (records.length == 0) throw new Error('The lookup didn\'t return an uma.');
+		const c = convertRecord(records[0], await loadData());
+		const {ids} = await saveAll([c]);
+		return {dbId: ids[0], title: c.title, warnings: c.warnings};
+	}
+
+	function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+	async function waitFor(fn, timeoutMs) {
+		const end = Date.now() + timeoutMs;
+		for (;;) {
+			const x = fn();
+			if (x) return x;
+			if (Date.now() > end) return null;
+			await sleep(50);
+		}
+	}
+
+	// open this panel's Save & load, select the saved uma and press Load, as if the user did it
+	async function loadSavedIntoPanel(saveLoadButton, dbId) {
+		if (!saveLoadButton || !saveLoadButton.isConnected) return false;
+		saveLoadButton.click();
+		const row = await waitFor(() => document.querySelector(`.horseSaveMngr .savedHorseTable tbody tr[data-id="${dbId}"]`), 5000);
+		if (!row) return false;
+		(row.querySelector('td:nth-child(3)') || row).click();
+		await waitFor(() => row.classList.contains('selected'), 2000);
+		await sleep(100);
+		const load = Array.from(document.querySelectorAll('.horseSaveMngr > :last-child button')).find(b => b.textContent.trim() == 'Load');
+		if (!load) return false;
+		load.click();
+		return true;
+	}
+
+	function openPartnerDialog(saveLoadButton) {
+		const overlay = document.createElement('div');
+		overlay.className = 'digitanPartnerOverlay';
+		overlay.innerHTML = `
+<form class="digitanPartnerDialog">
+	<h3>Load a veteran by Partner ID</h3>
+	<p>Paste the 9-digit Partner ID from the game. Lookups can take up to a minute.</p>
+	<input type="text" inputmode="numeric" autocomplete="off" placeholder="123456789" maxlength="11" />
+	<div class="digitanPartnerStatus"></div>
+	<div class="digitanPartnerButtons">
+		<button type="button" class="stdBtn btnType2">Cancel</button>
+		<button type="submit" class="stdBtn btnType1">Load</button>
+	</div>
+</form>`;
+		const form = overlay.querySelector('form');
+		const input = overlay.querySelector('input');
+		const status = overlay.querySelector('.digitanPartnerStatus');
+		const [cancel, submit] = overlay.querySelectorAll('button');
+		let busy = false;
+		const close = () => overlay.remove();
+		cancel.onclick = close;
+		overlay.addEventListener('click', e => { if (e.target == overlay && !busy) close(); });
+		overlay.addEventListener('keydown', e => { if (e.key == 'Escape' && !busy) close(); e.stopPropagation(); });
+		form.onsubmit = async (e) => {
+			e.preventDefault();
+			if (busy) return;
+			busy = true;
+			submit.disabled = input.disabled = true;
+			status.classList.remove('error');
+			status.textContent = 'Looking up…';
+			try {
+				const r = await lookupPartner(input.value);
+				close();
+				const loaded = await loadSavedIntoPanel(saveLoadButton, r.dbId);
+				toast([`${loaded ? 'Loaded' : 'Saved'} ${r.title}.`, ...(loaded ? [] : ['Find it in Save & load.']), ...r.warnings,
+					'It\'s also in Save & load now. Running style and aptitudes are a best guess. Check them for this track.'], false);
+			} catch (err) {
+				status.classList.add('error');
+				status.textContent = String(err.message || err);
+				busy = false;
+				submit.disabled = input.disabled = false;
+				input.focus();
+			}
+		};
+		document.body.appendChild(overlay);
+		input.focus();
 	}
 
 	function toast(lines, isError) {
@@ -292,6 +402,18 @@
 				pickAndImport(split.querySelector(':scope > button'));
 			};
 			li.appendChild(btn);
+			const li2 = document.createElement('li');
+			li2.className = 'digitanImportItem';
+			const btn2 = document.createElement('button');
+			btn2.textContent = 'Load from Partner ID';
+			btn2.onclick = (e) => {
+				e.preventDefault();
+				e.stopPropagation();
+				if (document.activeElement) document.activeElement.blur();
+				openPartnerDialog(split.querySelector(':scope > button'));
+			};
+			li2.appendChild(btn2);
+			menu.appendChild(li2);
 			menu.appendChild(li);
 		});
 	}
@@ -304,6 +426,16 @@
 .digitanImportToast.error { border-color: #d33; }
 .digitanImportToast > div + div { margin-top: 4px; font-size: 12px; }
 .digitanImportToast > button { position: absolute; top: 4px; right: 6px; border: none; background: none; font-size: 18px; cursor: pointer; color: inherit; }
+.digitanPartnerOverlay { position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; }
+.digitanPartnerDialog { background: #fff; color: #794016; border: 2px solid rgb(181,174,187); border-radius: 10px; padding: 18px 22px; width: min(420px, 90vw);
+	box-shadow: 0 6px 24px rgba(0,0,0,.25); font-size: 14px; }
+.digitanPartnerDialog h3 { margin: 0 0 6px 0; font-size: 18px; }
+.digitanPartnerDialog p { margin: 0 0 10px 0; }
+.digitanPartnerDialog input { width: 100%; box-sizing: border-box; font-size: 20px; letter-spacing: 2px; padding: 6px 10px; border: 2px solid rgb(181,174,187); border-radius: 6px; }
+.digitanPartnerStatus { min-height: 1.4em; margin: 8px 0; font-size: 13px; }
+.digitanPartnerStatus.error { color: #c22; }
+.digitanPartnerButtons { display: flex; gap: 12px; justify-content: flex-end; }
+.digitanPartnerButtons > button { min-width: 100px; }
 `;
 	document.head.appendChild(style);
 
@@ -311,5 +443,5 @@
 	decorateMenus();
 
 	// exposed for testing and for use from the console
-	window.digitanImport = {collectRecords, convertRecord, loadData, importFile};
+	window.digitanImport = {collectRecords, convertRecord, loadData, importFile, lookupPartner};
 })();
