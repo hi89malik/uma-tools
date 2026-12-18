@@ -105,8 +105,8 @@
 		let skipped = 0;
 		(rec.skill_array || []).forEach(s => {
 			const id = String(s.skill_id);
-			// the uma's own unique (1xxxxx) is added below so that it matches the star count, like the Umalator does
-			if (/^1\d{5}$/.test(id)) {
+			// the uma's own unique (1xxxx for 1-2★, 1xxxxx for 3★+) is added below so that it matches the star count, like the Umalator does
+			if (/^1\d{4,5}$/.test(id)) {
 				if (s.level != null) uniqueLv = Math.round(Number(s.level));
 				return;
 			}
