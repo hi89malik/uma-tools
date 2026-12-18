@@ -1,0 +1,315 @@
+// Import umas exported from digitan.fans (stables.json) into the Umalator's saved umas.
+//
+// This is a standalone add-on: it does not depend on the main bundle. It converts each exported game record into the
+// Umalator's serialized uma format and writes it to the same IndexedDB store that "Save & load" reads from, so imported
+// umas show up in the save manager and can be loaded into either slot.
+//
+// Accepted input (JSON file):
+//   - digitan.fans "Export" stables.json: an array of raw game records (card_id, speed, ..., skill_array, ...)
+//   - a single raw game record
+//   - digitan.fans API responses ({source, id, gameJson}) or stable entries ({data: {gameJson}}), alone or in an array
+(function () {
+	'use strict';
+
+	const SCRIPT_URL = document.currentScript ? document.currentScript.src : location.href;
+	const dataUrl = (name) => new URL(name, SCRIPT_URL).href;
+
+	// game aptitude values are 1..8 for G..S
+	const APTITUDE_LETTERS = ' GFEDCBAS';
+	const STRATEGIES = ['Nige', 'Senkou', 'Sasi', 'Oikomi'];
+	// order used by the Umalator: short mile medium long nige senkou sasi oikomi turf dirt
+	const APTITUDE_KEYS = [
+		'proper_distance_short', 'proper_distance_mile', 'proper_distance_middle', 'proper_distance_long',
+		'proper_running_style_nige', 'proper_running_style_senko', 'proper_running_style_sashi', 'proper_running_style_oikomi',
+		'proper_ground_turf', 'proper_ground_dirt'
+	];
+
+	let dataPromise = null;
+	function loadData() {
+		if (dataPromise == null) {
+			dataPromise = Promise.all([
+				fetch(dataUrl('umas.json')).then(r => r.json()),
+				fetch(dataUrl('skill_meta.json')).then(r => r.json())
+			]).then(([umas, skillmeta]) => ({umas, skillmeta}));
+		}
+		return dataPromise;
+	}
+
+	function isGameRecord(x) {
+		return x != null && typeof x == 'object' && Number(x.card_id) > 0 && 'speed' in x;
+	}
+
+	function collectRecords(json) {
+		const out = [];
+		(function walk(x) {
+			if (Array.isArray(x)) {
+				x.forEach(walk);
+			} else if (isGameRecord(x)) {
+				out.push(x);
+			} else if (x != null && typeof x == 'object') {
+				if (x.gameJson) walk(x.gameJson);
+				else if (x.data) walk(x.data);
+				else if (x.entries) walk(x.entries);
+			}
+		})(json);
+		return out;
+	}
+
+	function aptitudeLetter(n) {
+		n = Math.round(Number(n));
+		if (!Number.isFinite(n)) n = 1;
+		return APTITUDE_LETTERS[Math.min(Math.max(n, 1), 8)];
+	}
+
+	function uniqueSkillForUma(outfitId, starCount) {
+		// same formula as components/HorseDefTypes.ts
+		const i = +outfitId.slice(1, -2), v = +outfitId.slice(-2);
+		return (10000 * (1 + 9 * +(starCount > 2)) + 10000 * (v - 1) + i * 10 + 1).toString();
+	}
+
+	function bestIndex(values, preferred) {
+		let best = -1;
+		values.forEach((v, i) => {
+			if (best == -1 || v > values[best] || (v == values[best] && i == preferred)) best = i;
+		});
+		return best;
+	}
+
+	// returns {uma, title, score, warnings} or throws
+	function convertRecord(rec, {umas, skillmeta}) {
+		const warnings = [];
+		const outfitId = String(rec.card_id);
+		const chara = umas[outfitId.slice(0, 4)];
+		const outfit = chara && chara.outfits[outfitId];
+		if (!outfit) {
+			throw new Error(`outfit ${outfitId} is not in this version of the Umalator's data`);
+		}
+		const starCount = Math.min(Math.max(Math.round(Number(rec.rarity)) || outfit.rarity || 3, 1), 5);
+
+		const aptValues = APTITUDE_KEYS.map(k => Math.round(Number(rec[k])) || 1);
+		const aptitudes = aptValues.map(aptitudeLetter);
+
+		// running style isn't part of the record, so pick the best style aptitude, preferring the outfit's default style on ties
+		const stratIdx = bestIndex(aptValues.slice(4, 8), outfit.strategy - 1);
+		const strategy = STRATEGIES[stratIdx];
+		// the track isn't known yet either, so use the best distance and surface aptitudes
+		const distanceAptitude = aptitudes[bestIndex(aptValues.slice(0, 4), -1)];
+		const surfaceAptitude = aptitudes[8 + bestIndex(aptValues.slice(8, 10), 0)];
+		const strategyAptitude = aptitudes[4 + stratIdx];
+
+		const uid = uniqueSkillForUma(outfitId, starCount);
+		const minLv = starCount % 3 + Math.floor(starCount / 3);
+		let uniqueLv = minLv;
+		const skills = [];
+		const seenGroups = new Set();
+		let skipped = 0;
+		(rec.skill_array || []).forEach(s => {
+			const id = String(s.skill_id);
+			// the uma's own unique (1xxxxx) is added below so that it matches the star count, like the Umalator does
+			if (/^1\d{5}$/.test(id)) {
+				if (s.level != null) uniqueLv = Math.round(Number(s.level));
+				return;
+			}
+			const meta = skillmeta[id];
+			if (!meta) { ++skipped; return; }
+			// the Umalator keeps one skill per group (e.g. the gold version replaces the white one)
+			const isDebuff = meta.iconId[0] == '3';
+			if (!isDebuff && seenGroups.has(meta.groupId)) {
+				const prev = skills.findIndex(x => skillmeta[x].groupId == meta.groupId);
+				// keep the better one (gold over white, ◎ over ○), using the same score the Umalator ranks umas with
+				const pm = prev != -1 && skillmeta[skills[prev]];
+				if (pm && (meta.score > pm.score || (meta.score == pm.score && +id < +skills[prev]))) skills[prev] = id;
+				return;
+			}
+			seenGroups.add(meta.groupId);
+			skills.push(id);
+		});
+		if (skillmeta[uid]) {
+			skills.unshift(uid);
+		} else {
+			warnings.push(`unique skill ${uid} not found`);
+		}
+		uniqueLv = Math.min(Math.max(uniqueLv, minLv), minLv + 3);
+		if (skipped > 0) warnings.push(`${skipped} skill${skipped == 1 ? ' that isn\'t' : 's that aren\'t'} in the Umalator's data ${skipped == 1 ? 'was' : 'were'} skipped`);
+
+		const uma = {
+			outfitId,
+			starCount,
+			speed: +rec.speed || 1,
+			stamina: +rec.stamina || 1,
+			power: +rec.power || 1,
+			guts: +rec.guts || 1,
+			wisdom: +rec.wiz || 1,
+			strategy,
+			distanceAptitude,
+			surfaceAptitude,
+			strategyAptitude,
+			aptitudes,
+			skills,
+			uniqueLv,
+			mood: 2,
+			popularity: 1
+		};
+
+		const name = (chara.name && (chara.name[1] || chara.name[0])) || 'Umamusume';
+		const epithet = outfit.epithet ? ' ' + outfit.epithet : '';
+		const score = Number(rec.rank_score) || 0;
+		const title = `${epithet.trim() ? epithet.trim() + ' ' : ''}${name} · ${uma.speed}/${uma.stamina}/${uma.power}/${uma.guts}/${uma.wisdom}`;
+		return {uma, title, score, warnings};
+	}
+
+	function openDb() {
+		return new Promise((resolve, reject) => {
+			// must match components/HorseSaveMngr.tsx
+			const req = indexedDB.open('savedUmas', 1);
+			req.onupgradeneeded = () => {
+				const db = req.result;
+				const store = db.createObjectStore('umas', {keyPath: 'id', autoIncrement: true});
+				store.createIndex('modified', 'modified', {unique: false});
+				store.createIndex('recent', 'lastUsed', {unique: false});
+				store.createIndex('outfitId', 'uma.outfitId', {unique: false});
+			};
+			req.onsuccess = () => resolve(req.result);
+			req.onerror = () => reject(req.error);
+		});
+	}
+
+	function reqPromise(req) {
+		return new Promise((resolve, reject) => {
+			req.onsuccess = () => resolve(req.result);
+			req.onerror = () => reject(req.error);
+		});
+	}
+
+	async function saveAll(converted) {
+		const db = await openDb();
+		try {
+			const tx = db.transaction('umas', 'readwrite');
+			const store = tx.objectStore('umas');
+			const existing = await reqPromise(store.getAll());
+			const seen = new Set(existing.map(e => e.importKey).filter(Boolean));
+			let added = 0, duplicates = 0;
+			const now = Date.now();
+			converted.forEach((c, i) => {
+				const importKey = 'digitan:' + JSON.stringify(c.uma);
+				if (seen.has(importKey)) { ++duplicates; return; }
+				seen.add(importKey);
+				// stagger timestamps so the save manager (sorted by modified) keeps the file's order
+				const t = new Date(now - i);
+				store.add({title: c.title, uma: c.uma, score: c.score, modified: t, lastUsed: t, importKey});
+				++added;
+			});
+			await new Promise((resolve, reject) => {
+				tx.oncomplete = resolve;
+				tx.onerror = () => reject(tx.error);
+				tx.onabort = () => reject(tx.error);
+			});
+			return {added, duplicates};
+		} finally {
+			db.close();
+		}
+	}
+
+	async function importFile(file) {
+		const text = await file.text();
+		let json;
+		try {
+			json = JSON.parse(text);
+		} catch (e) {
+			throw new Error('That file isn\'t valid JSON.');
+		}
+		const records = collectRecords(json);
+		if (records.length == 0) {
+			throw new Error('No umas found. Use the stables.json file from digitan.fans → Stables → Export.');
+		}
+		const data = await loadData();
+		const converted = [], failures = [], warnings = [];
+		records.forEach((rec, i) => {
+			try {
+				const c = convertRecord(rec, data);
+				converted.push(c);
+				c.warnings.forEach(w => warnings.push(`${c.title}: ${w}`));
+			} catch (e) {
+				failures.push(`#${i + 1}: ${e.message}`);
+			}
+		});
+		const {added, duplicates} = converted.length > 0 ? await saveAll(converted) : {added: 0, duplicates: 0};
+		return {added, duplicates, failures, warnings};
+	}
+
+	function toast(lines, isError) {
+		const el = document.createElement('div');
+		el.className = 'digitanImportToast' + (isError ? ' error' : '');
+		lines.forEach(l => {
+			const p = document.createElement('div');
+			p.textContent = l;
+			el.appendChild(p);
+		});
+		const close = document.createElement('button');
+		close.textContent = '×';
+		close.onclick = () => el.remove();
+		el.appendChild(close);
+		document.body.appendChild(el);
+		setTimeout(() => el.remove(), isError ? 20000 : 10000);
+	}
+
+	function pickAndImport(saveLoadButton) {
+		const input = document.createElement('input');
+		input.type = 'file';
+		input.accept = '.json,application/json';
+		input.onchange = async () => {
+			const file = input.files && input.files[0];
+			if (!file) return;
+			try {
+				const r = await importFile(file);
+				const lines = [`Imported ${r.added} uma${r.added == 1 ? '' : 's'} from digitan.fans.`];
+				if (r.duplicates > 0) lines.push(`${r.duplicates} already imported, skipped.`);
+				if (r.failures.length > 0) lines.push(`${r.failures.length} couldn't be converted: ${r.failures.join('; ')}`);
+				r.warnings.forEach(w => lines.push(w));
+				lines.push('Running style and aptitudes are a best guess. Check them after loading.');
+				toast(lines, r.added == 0 && r.failures.length > 0);
+				// open "Save & load" so the imported umas are right there
+				if (r.added > 0 && saveLoadButton && saveLoadButton.isConnected) saveLoadButton.click();
+			} catch (e) {
+				toast([String(e.message || e)], true);
+			}
+		};
+		input.click();
+	}
+
+	function decorateMenus() {
+		document.querySelectorAll('.horseTopButtonsRow .splitBtn').forEach(split => {
+			const menu = split.querySelector('ul[aria-role="menu"]');
+			if (!menu || menu.querySelector('.digitanImportItem')) return;
+			const li = document.createElement('li');
+			li.className = 'digitanImportItem';
+			const btn = document.createElement('button');
+			btn.textContent = 'Import digitan.fans stables.json';
+			btn.onclick = (e) => {
+				e.preventDefault();
+				e.stopPropagation();
+				if (document.activeElement) document.activeElement.blur();
+				pickAndImport(split.querySelector(':scope > button'));
+			};
+			li.appendChild(btn);
+			menu.appendChild(li);
+		});
+	}
+
+	const style = document.createElement('style');
+	style.textContent = `
+.digitanImportToast { position: fixed; right: 16px; bottom: 16px; z-index: 10000; max-width: 420px; padding: 12px 32px 12px 14px;
+	background: #fff; color: #794016; border: 2px solid rgb(181,174,187); border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.2);
+	font-size: 14px; line-height: 1.4; }
+.digitanImportToast.error { border-color: #d33; }
+.digitanImportToast > div + div { margin-top: 4px; font-size: 12px; }
+.digitanImportToast > button { position: absolute; top: 4px; right: 6px; border: none; background: none; font-size: 18px; cursor: pointer; color: inherit; }
+`;
+	document.head.appendChild(style);
+
+	new MutationObserver(decorateMenus).observe(document.body, {childList: true, subtree: true});
+	decorateMenus();
+
+	// exposed for testing and for use from the console
+	window.digitanImport = {collectRecords, convertRecord, loadData, importFile};
+})();
