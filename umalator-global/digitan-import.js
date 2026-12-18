@@ -1,4 +1,5 @@
-// Import umas from digitan.fans into the Umalator's saved umas, either from a stables.json export or by looking up a
+// Import veterans into the Umalator's saved umas, from an UmaExtractor data.json or a digitan.fans stables.json (a picker
+// lets you choose which ones to save), or by looking up a
 // 9-digit in-game Partner ID ("Load from Partner ID" in each uma's Save & load menu, which also loads it into that slot).
 //
 // This is a standalone add-on: it does not depend on the main bundle. It converts each exported game record into the
@@ -224,7 +225,7 @@
 		}
 	}
 
-	async function importFile(file) {
+	async function readFile(file) {
 		const text = await file.text();
 		let json;
 		try {
@@ -234,21 +235,36 @@
 		}
 		const records = collectRecords(json);
 		if (records.length == 0) {
-			throw new Error('No umas found. Use the stables.json file from digitan.fans → Stables → Export.');
+			throw new Error('No veterans found. Use UmaExtractor\'s data.json or digitan.fans → Stables → Export.');
 		}
 		const data = await loadData();
-		const converted = [], failures = [], warnings = [];
-		records.forEach((rec, i) => {
+		return records.map((rec, i) => {
 			try {
-				const c = convertRecord(rec, data);
-				converted.push(c);
-				c.warnings.forEach(w => warnings.push(`${c.title}: ${w}`));
+				return {rec, ...convertRecord(rec, data)};
 			} catch (e) {
-				failures.push(`#${i + 1}: ${e.message}`);
+				return {rec, error: e.message};
 			}
 		});
-		const {added, duplicates} = converted.length > 0 ? await saveAll(converted) : {added: 0, duplicates: 0};
-		return {added, duplicates, failures, warnings};
+	}
+
+	async function existingImportKeys() {
+		const db = await openDb();
+		try {
+			const all = await reqPromise(db.transaction('umas', 'readonly').objectStore('umas').getAll());
+			return new Set(all.map(e => e.importKey).filter(Boolean));
+		} finally {
+			db.close();
+		}
+	}
+
+	const importKeyOf = (c) => 'digitan:' + JSON.stringify(c.uma);
+
+	// non-UI entry point, kept for testing / console use: imports everything in the file
+	async function importFile(file) {
+		const items = await readFile(file);
+		const ok = items.filter(x => !x.error);
+		const {added, duplicates} = ok.length > 0 ? await saveAll(ok) : {added: 0, duplicates: 0};
+		return {added, duplicates, failures: items.filter(x => x.error).map(x => x.error), warnings: []};
 	}
 
 	async function lookupPartner(partnerId) {
@@ -363,6 +379,129 @@
 		setTimeout(() => el.remove(), isError ? 20000 : 10000);
 	}
 
+	let iconsPromise = null;
+	function loadIcons() {
+		if (iconsPromise == null) iconsPromise = fetch(dataUrl('../icons.json')).then(r => r.json()).catch(() => ({}));
+		return iconsPromise;
+	}
+
+	const esc = (x) => String(x).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+
+	const STRATEGY_NAMES = {Nige: 'Front', Senkou: 'Pace', Sasi: 'Late', Oikomi: 'End'};
+
+	async function openPicker(items, saveLoadButton) {
+		const [icons, known] = await Promise.all([loadIcons(), existingImportKeys()]);
+		const rows = items.map((it, i) => ({
+			...it, i,
+			saved: !it.error && known.has(importKeyOf(it)),
+			name: it.error ? `Unknown uma (card ${it.rec.card_id})` : it.title.split(' · ')[0],
+			search: (it.error ? String(it.rec.card_id) : it.title.split(' · ')[0]).toLowerCase(),
+			date: String(it.rec.create_time || it.rec.register_time || '')
+		}));
+		const selected = new Set();
+
+		const overlay = document.createElement('div');
+		overlay.className = 'digitanPartnerOverlay';
+		overlay.innerHTML = `
+<div class="digitanPicker">
+	<h3>Choose veterans to save</h3>
+	<div class="digitanPickerTools">
+		<input type="search" placeholder="Filter by name…" />
+		<select>
+			<option value="score">Sort: rating</option>
+			<option value="speed">Sort: speed</option>
+			<option value="stamina">Sort: stamina</option>
+			<option value="name">Sort: name</option>
+			<option value="file">Sort: file order</option>
+		</select>
+		<button type="button" class="stdBtn btnType2 selAll">Select shown</button>
+		<button type="button" class="stdBtn btnType2 selNone">Clear</button>
+	</div>
+	<div class="digitanPickerList"><table><thead><tr><th></th><th>Uma</th><th>Rating</th><th>Spd</th><th>Sta</th><th>Pow</th><th>Gut</th><th>Wit</th><th>Style</th><th>Skills</th></tr></thead><tbody></tbody></table></div>
+	<div class="digitanPickerFooter">
+		<span class="digitanPickerCount"></span>
+		<button type="button" class="stdBtn btnType2 cancel">Cancel</button>
+		<button type="button" class="stdBtn btnType1 save">Save selected</button>
+	</div>
+</div>`;
+		const $ = (q) => overlay.querySelector(q);
+		const tbody = $('tbody'), filter = $('input[type=search]'), sort = $('select'), count = $('.digitanPickerCount'), save = $('.save');
+		const close = () => overlay.remove();
+
+		function shown() {
+			const q = filter.value.trim().toLowerCase();
+			const list = rows.filter(r => !q || r.search.includes(q));
+			const k = sort.value;
+			const val = (r, f) => r.error ? -1 : f(r);
+			if (k == 'score') list.sort((a, b) => val(b, r => r.score) - val(a, r => r.score));
+			else if (k == 'speed') list.sort((a, b) => val(b, r => r.uma.speed) - val(a, r => r.uma.speed));
+			else if (k == 'stamina') list.sort((a, b) => val(b, r => r.uma.stamina) - val(a, r => r.uma.stamina));
+			else if (k == 'name') list.sort((a, b) => a.search.localeCompare(b.search));
+			return list;
+		}
+
+		function render() {
+			tbody.textContent = '';
+			shown().forEach(r => {
+				const tr = document.createElement('tr');
+				tr.dataset.i = r.i;
+				if (r.error || r.saved) tr.className = 'disabled';
+				else if (selected.has(r.i)) tr.className = 'selected';
+				const icon = !r.error && icons[r.uma.outfitId] ? `<img src="/uma-tools/icons/chara/${icons[r.uma.outfitId][1]}.png" width="28" height="28" loading="lazy" />` : '';
+				const cells = r.error
+					? [`<input type="checkbox" disabled />`, `<span title="${esc(r.error)}">${esc(r.name)}</span>`, '', '', '', '', '', '', '', '']
+					: [`<input type="checkbox" ${r.saved || selected.has(r.i) ? 'checked' : ''} ${r.saved ? 'disabled' : ''} />`,
+					   `<div class="digitanPickerName">${icon}<span>${esc(r.name)}${r.saved ? ' <em>(saved)</em>' : ''}</span></div>`,
+					   r.score, r.uma.speed, r.uma.stamina, r.uma.power, r.uma.guts, r.uma.wisdom,
+					   `${STRATEGY_NAMES[r.uma.strategy] || r.uma.strategy} ${r.uma.strategyAptitude}`, r.uma.skills.length];
+				tr.innerHTML = cells.map(c => `<td>${c}</td>`).join('');
+				tbody.appendChild(tr);
+			});
+			const n = selected.size;
+			count.textContent = `${n} selected · ${rows.length} in file`;
+			save.disabled = n == 0;
+			save.textContent = n > 0 ? `Save ${n} selected` : 'Save selected';
+		}
+
+		tbody.addEventListener('click', e => {
+			const tr = e.target.closest('tr');
+			if (!tr || tr.classList.contains('disabled')) return;
+			const i = +tr.dataset.i;
+			if (selected.has(i)) selected.delete(i); else selected.add(i);
+			render();
+		});
+		filter.addEventListener('input', render);
+		sort.addEventListener('change', render);
+		$('.selAll').onclick = () => { shown().forEach(r => { if (!r.error && !r.saved) selected.add(r.i); }); render(); };
+		$('.selNone').onclick = () => { selected.clear(); render(); };
+		$('.cancel').onclick = close;
+		overlay.addEventListener('click', e => { if (e.target == overlay) close(); });
+		overlay.addEventListener('keydown', e => { if (e.key == 'Escape') close(); e.stopPropagation(); });
+		save.onclick = async () => {
+			const chosen = rows.filter(r => selected.has(r.i));
+			// keep the order they're shown in, so Save & load lists them the same way
+			const order = shown().map(r => r.i);
+			chosen.sort((a, b) => order.indexOf(a.i) - order.indexOf(b.i));
+			save.disabled = true;
+			try {
+				const {added, duplicates} = await saveAll(chosen);
+				close();
+				const lines = [`Saved ${added} veteran${added == 1 ? '' : 's'} to Save & load.`];
+				if (duplicates > 0) lines.push(`${duplicates} were already saved.`);
+				lines.push('Running style and aptitudes are a best guess. Check them for your track after loading.');
+				toast(lines, false);
+				if (added > 0 && saveLoadButton && saveLoadButton.isConnected) saveLoadButton.click();
+			} catch (err) {
+				save.disabled = false;
+				toast([String(err.message || err)], true);
+			}
+		};
+
+		render();
+		document.body.appendChild(overlay);
+		filter.focus();
+	}
+
 	function pickAndImport(saveLoadButton) {
 		const input = document.createElement('input');
 		input.type = 'file';
@@ -371,15 +510,7 @@
 			const file = input.files && input.files[0];
 			if (!file) return;
 			try {
-				const r = await importFile(file);
-				const lines = [`Imported ${r.added} uma${r.added == 1 ? '' : 's'} from digitan.fans.`];
-				if (r.duplicates > 0) lines.push(`${r.duplicates} already imported, skipped.`);
-				if (r.failures.length > 0) lines.push(`${r.failures.length} couldn't be converted: ${r.failures.join('; ')}`);
-				r.warnings.forEach(w => lines.push(w));
-				lines.push('Running style and aptitudes are a best guess. Check them after loading.');
-				toast(lines, r.added == 0 && r.failures.length > 0);
-				// open "Save & load" so the imported umas are right there
-				if (r.added > 0 && saveLoadButton && saveLoadButton.isConnected) saveLoadButton.click();
+				await openPicker(await readFile(file), saveLoadButton);
 			} catch (e) {
 				toast([String(e.message || e)], true);
 			}
@@ -394,7 +525,7 @@
 			const li = document.createElement('li');
 			li.className = 'digitanImportItem';
 			const btn = document.createElement('button');
-			btn.textContent = 'Import digitan.fans stables.json';
+			btn.textContent = 'Import veterans from file…';
 			btn.onclick = (e) => {
 				e.preventDefault();
 				e.stopPropagation();
@@ -436,6 +567,25 @@
 .digitanPartnerStatus.error { color: #c22; }
 .digitanPartnerButtons { display: flex; gap: 12px; justify-content: flex-end; }
 .digitanPartnerButtons > button { min-width: 100px; }
+.digitanPicker { background: #fff; color: #794016; border: 2px solid rgb(181,174,187); border-radius: 10px; padding: 16px 20px;
+	width: min(980px, 94vw); height: min(760px, 90vh); display: flex; flex-direction: column; gap: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.25); font-size: 14px; }
+.digitanPicker h3 { margin: 0; font-size: 18px; }
+.digitanPickerTools { display: flex; gap: 8px; align-items: center; }
+.digitanPickerTools input { flex: 1; font-size: 15px; padding: 5px 8px; border: 2px solid rgb(181,174,187); border-radius: 6px; }
+.digitanPickerTools select { font-size: 14px; padding: 4px; }
+.digitanPickerList { flex: 1; overflow: auto; border: 2px solid rgb(181,174,187); border-radius: 6px; }
+.digitanPickerList table { border-collapse: collapse; width: 100%; font-weight: bold; text-align: center; }
+.digitanPickerList th { position: sticky; top: 0; background: linear-gradient(#fff,#e4e0e9); padding: 4px; z-index: 1; }
+.digitanPickerList td { padding: 3px 6px; border-top: 1px solid #eee; }
+.digitanPickerList tbody tr { cursor: pointer; }
+.digitanPickerList tbody tr:hover { background: #f6f1fa; }
+.digitanPickerList tbody tr.selected { background: #e5f7c9; }
+.digitanPickerList tbody tr.disabled { cursor: default; opacity: .5; }
+.digitanPickerList td:nth-child(2) { text-align: left; }
+.digitanPickerName { display: flex; align-items: center; gap: 6px; }
+.digitanPickerFooter { display: flex; gap: 12px; align-items: center; justify-content: flex-end; }
+.digitanPickerCount { margin-right: auto; }
+.digitanPickerFooter > button { min-width: 110px; }
 `;
 	document.head.appendChild(style);
 
